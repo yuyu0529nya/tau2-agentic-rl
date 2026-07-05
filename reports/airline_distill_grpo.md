@@ -177,10 +177,28 @@ Every delta's CI excludes 0. The distillation floor is now significant *on its o
 The two best RL checkpoints tie (0.550 vs 0.545) — the bigger mega teacher set did not beat the
 114-set at the RL ceiling, consistent with §5. Headline arc: **base 0.20 → distill 0.41 → RL 0.55**.
 
+## 6d. Training-seed robustness (3 independent replicates)
+
+Three GRPO replicates from the same e9 floor with fully isolated training randomness
+(rollout-sampling and update RNG both re-seeded; eval seed held constant for fair pairing):
+
+| replicate | curve (it1/2/3) | endpoint | Δ vs base | Δ vs SFT-init |
+|---|---|---|---|---|
+| seed 101 | 0.51 / 0.53 / 0.52 | 0.520 | +0.34 ★ | +0.17 ★ |
+| seed 202 | 0.43 / 0.52 / 0.55 | 0.550 | +0.37 ★ | +0.20 ★ |
+| seed 303 | 0.52 / 0.43 / 0.49 | 0.490 | +0.31 ★ | +0.14 ★ |
+
+**Every seed independently replicates both stages with individual significance** (all six paired
+CIs exclude 0). Trajectories differ (early or mid-run dips), but endpoints converge to
+0.49–0.55 (mean 0.52 ± 0.03). The effect is robust to training randomness; only the exact
+endpoint carries ~±0.03 seed variance.
+
 ## 7. Honest caveats
 
 - n = 20 held-out tasks (airline's full held-out set); CIs are wide even where significant. The
   10-trial nail-down (§6b) tightens the per-task rate estimates but the task count is fixed at 20.
+- Endpoint seed-variance is ±0.03 (§6d): quote "0.49–0.55 across seeds, best checkpoint 0.55",
+  not "always 0.55".
 - The self-hosted user-simulator drifts run-to-run (base ranged 0.17–0.23 across sessions), which is
   why same-session base/init are the only valid comparators and cross-night absolute numbers are not.
 - Teacher dialogues used an API user-simulator; evals use the self-hosted 7B — a mild train/eval
