@@ -16,6 +16,11 @@ Warm-starting the same trainer from a teacher-trajectory distillation floor flip
 significant win. Three rigorous nulls → diagnosis → fix (distill, then RL) → confirmation.
 Full write-up: [`reports/airline_distill_grpo.md`](reports/airline_distill_grpo.md).
 
+> Companion repo: [**search-agent-rlvr**](https://github.com/yuyu0529nya/search-agent-rlvr) — the
+> controlled-environment RL-science leg (verifiable-reward retrieval agent, EM 38.7% → 49.3%,
+> n=2400 p<1e-30), where the over-optimization mechanisms and the anti-collapse levers used here
+> were first studied in isolation.
+
 ## The system
 - **Self-built GRPO trainer** adapted to tau2: normalizes tau2's flat tool-call dialect,
   groups rollouts by task, group-relative advantage with **outcome-variance gating**,
