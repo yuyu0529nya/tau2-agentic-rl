@@ -5,6 +5,17 @@ tool-calling** customer-service agents on **tau2-bench (airline)** — a full
 **Baseline → SFT → GRPO** pipeline, built end to end on vLLM + QLoRA. No veRL, no TRL —
 the whole loop is my own.
 
+## Headline result
+**Held-out pass^1: base 0.20 → teacher-distilled SFT 0.41 → GRPO 0.55** (10-trial nail-down,
+n=200 per checkpoint, every stage's paired bootstrap CI excluding 0; single-session peak 0.56).
+
+The decisive evidence is a **controlled contrast**: the identical GRPO 2×2 ablation run from the
+raw base is *all-null* — with base success ~20%, most rollout groups come back all-fail, so the
+group-relative advantage has zero variance and there is no gradient (**gradient starvation**).
+Warm-starting the same trainer from a teacher-trajectory distillation floor flips every arm to a
+significant win. Three rigorous nulls → diagnosis → fix (distill, then RL) → confirmation.
+Full write-up: [`reports/airline_distill_grpo.md`](reports/airline_distill_grpo.md).
+
 ## The system
 - **Self-built GRPO trainer** adapted to tau2: normalizes tau2's flat tool-call dialect,
   groups rollouts by task, group-relative advantage with **outcome-variance gating**,

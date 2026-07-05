@@ -19,16 +19,26 @@ GSM8K, Qwen2.5-1.5B, 4-iteration on-policy GRPO with exact-match reward:
 **pass@1 61.4% → 67.4% (+6.0, McNemar p<0.001, n=1319).** Training success rose monotonically
 across iterations. → `gsm8k_rlvr_findings.md`.
 
-## Result 2 — a rigorous negative result + deep diagnosis (noisy reward)
-tau2-bench airline (multi-turn tool agent, Qwen2.5-7B). End-to-end RL produced no significant
-pass@1 gain, and I diagnosed precisely why, from the data:
-- SFT collapse mechanism (tool over-calling; offline metrics hide a multi-turn failure).
-- A phantom gradient from a dense reward fabricating advantage on all-fail groups; a reward-code
-  bug (flat-vs-nested tool-call parsing) that silenced all tool-category rules.
-- A train/eval token-budget mismatch; a proven train/held-out skill-coverage gap.
-- The dominant eval-noise source identified as the LLM user-simulator (the same base scored 0.35
-  and 0.20 across runs), motivating a variance-controlled paired evaluation.
-→ `grpo_rl_phase_findings.md`, `m1_m2_sft_endtoend_findings.md`.
+## Result 2 — three nulls diagnosed, then flipped into the biggest win (tau2 airline)
+tau2-bench airline (multi-turn tool agent, Qwen2.5-7B). End-to-end RL from the raw base first
+produced three rigorous nulls — which I diagnosed precisely from the data:
+- **Gradient starvation**: base ~20% success → most rollout groups all-fail → zero intra-group
+  variance → no learning signal; plus a phantom gradient from a dense reward fabricating
+  advantage on all-fail groups, and a reward-code bug (flat-vs-nested tool-call parsing).
+- A self-sampling **skill-coverage gap** (the policy's own successes never call the
+  reservation-change write-tools that held-out tasks need).
+- The dominant eval-noise source identified as the LLM user-simulator, motivating a
+  variance-controlled paired evaluation (pinned-greedy user-sim, fixed seed, paired-by-task).
+
+Then the fix, proven by controlled contrast: **teacher-trajectory distillation as a warm start,
+then GRPO** — held-out **pass^1 0.20 → 0.41 (distilled SFT) → 0.55 (GRPO)**, 10-trial nail-down
+(n=200/checkpoint), every stage's paired bootstrap CI excluding 0. The *identical* GRPO 2×2
+ablation is all-null from base and uniformly significant from the distillation floor — the
+blocker was the starting policy, not the algorithm. Mechanistic extras: the RL ceiling is set by
+skill coverage, not SFT-floor height; training saturates by ~iter 5 and stays collapse-free
+through 10 iters (length-aware advantage), while turn-discounted advantage flatlines at matched
+budget. → `airline_distill_grpo.md`, `airline_distill_sft.md`, `grpo_rl_phase_findings.md`,
+`m1_m2_sft_endtoend_findings.md`.
 
 ## Result 3 — the Agent + RL flagship (multi-turn search agent, verifiable reward)
 A multi-turn retrieval agent (`<search>` → BM25 over the HotpotQA distractor corpus → `<answer>`),
@@ -39,12 +49,12 @@ mechanistically (answers shrank 24→7 chars as the policy over-paid for brevity
 sweet spot), and handled with checkpoint selection / early stopping. → `search_agent_rlvr_findings.md`.
 
 ## Why the three results are one story
-Same trainer, three reward regimes. The airline analysis concluded the blocker was the
-reward/eval *signal*, not the algorithm. The GSM8K win confirmed it on single-turn reasoning, and
-the search agent extends it to a **multi-turn tool-use agent**: swap in a verifiable reward and the
-identical trainer produces a significant gain — and shows the next failure mode (over-optimization)
-once the gain is real. Diagnosis → prediction → confirmation, plus the discipline to spot when more
-training makes things worse.
+Same trainer, three reward regimes. The airline nulls were diagnosed as a *starting-policy /
+signal* problem, not an algorithm problem. The GSM8K win confirmed the trainer on single-turn
+reasoning; the search agent confirmed it on a multi-turn tool-use agent with a verifiable reward;
+and the airline line closed the loop — inject the missing skills by distillation and the very
+same trainer that was null from base delivers its largest gain (0.20 → 0.55). Diagnosis →
+prediction → confirmation → fix, plus the discipline to spot when more training stops helping.
 
 ## Map
 - Code: `scripts/grpo/` (collect/update/reward/eval, gsm8k_*, search_agent/qa_reward/search_retriever,
