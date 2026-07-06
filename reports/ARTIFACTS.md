@@ -11,6 +11,23 @@ Remote machine:
 yujuntao@10.2.157.44:/data/yujuntao/yuyu
 ```
 
+## GitHub artifact backup
+
+Key evaluation JSONL files and master logs are backed up in:
+
+```text
+artifacts/tau2-airline/tau2-key-eval-artifacts-20260706.tgz
+```
+
+SHA256:
+
+```text
+430a7b637763ffcc795873f0ac9ad68f8e37fa6bf1375a065fde0a2c0616905f
+```
+
+This compact bundle includes raw evaluation evidence only. Trained adapters, model weights,
+training rollout JSONL files, vLLM server logs, caches, and virtualenvs remain excluded from git.
+
 ## 2026-07-05/06 training-seed robustness run
 
 Run directory:
