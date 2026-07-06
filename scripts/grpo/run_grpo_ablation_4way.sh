@@ -3,13 +3,13 @@ set -uo pipefail
 # Airline GRPO ablation: vanilla(binary,no-LATA) vs prm_lite+LATA. Shared usersim + base eval.
 # 30 train / 20 held-out tasks, N=4, ITERS=3, eval 2-trial (agent temp 0.5). Paired bootstrap CI.
 # GPU0 usersim resident; GPU1 policy (rollout up / stopped before QLoRA update). NO auto-shutdown.
-WORKDIR="${WORKDIR:-/home/yujuntao/yuyu}"; PYBIN="${PYBIN:-$WORKDIR/venv/bin/python}"
+WORKDIR="${WORKDIR:-$HOME/agentic-rl}"; PYBIN="${PYBIN:-$WORKDIR/venv/bin/python}"
 cd "$WORKDIR"
 export PATH="${EXTRA_PATH:-$WORKDIR/venv/bin}:$HOME/.local/bin:/usr/local/bin:$PATH"
 export PYTHONUNBUFFERED=1 PYTHONUTF8=1 TOKENIZERS_PARALLELISM=false
 export HF_HOME="${HF_HOME:-$WORKDIR/hf-cache}"
 export LD_LIBRARY_PATH="$($PYBIN -c 'import os,glob,nvidia;print(":".join(sorted(glob.glob(os.path.dirname(nvidia.__file__)+"/*/lib"))))' 2>/dev/null):${LD_LIBRARY_PATH:-}"
-export TAU2_CMD="${TAU2_CMD:-uv run tau2}" OPENAI_API_KEY=dummy
+export TAU2_CMD="${TAU2_CMD:-tau2}" OPENAI_API_KEY=dummy  # this box: tau2 in venv (NOT uv) — uv run tau2 silently produces 0 sims here
 
 RUN="${RUN:-grpo_ablation}"
 POLICY_MODEL="${POLICY_MODEL:-$WORKDIR/models/qwen25-7b-instruct}"
@@ -27,6 +27,9 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"; GPU_UTIL="${GPU_UTIL:-0.80}"; MAXC="${M
 POLICY_GPU="${POLICY_GPU:-1}"; USER_GPU="${USER_GPU:-0}"
 PPORT="${PPORT:-18000}"; UPORT="${UPORT:-18001}"; HOST=127.0.0.1
 OUT="outputs/$RUN"; mkdir -p "$OUT" outputs/vllm_logs
+# ssh-replay guard: a laptop sleep/wake can REPLAY the buffered launch command (seen 07-03).
+exec 9>"$OUT/.run.lock"
+flock -n 9 || { echo "[abl] another $RUN instance is already running — refusing (replay guard)"; exit 9; }
 # show progress in the TERMINAL and also keep the full log (run in foreground to watch live;
 # or background it and `tail -f $OUT/master.log`). Clean progress: pipe through the grep below.
 exec > >(tee -a "$OUT/master.log") 2>&1
@@ -94,19 +97,23 @@ collect() {  # tasks N temp save out seed
 }
 passrate() { $PYBIN -c "import json;rs=[json.loads(l)['reward'] for l in open('$1')];print(f'pass^1={sum(1 for r in rs if r>=1-1e-6)}/{len(rs)} mean={sum(rs)/max(len(rs),1):.3f}')" 2>&1; }
 
-run_method() {  # name reward_mode lata
-  local name="$1" rm="$2" lata="$3" CUR=""
-  echo "############### METHOD $name (reward=$rm lata=$lata) $(date +%H:%M:%S) ###############"
+run_method() {  # name reward_mode lata [td_alpha]
+  # INIT_ADAPTER (env, optional): warm-start every method from this adapter (e.g. a distill-SFT
+  # checkpoint) instead of raw base. Empty = original from-base behavior.
+  local name="$1" rm="$2" lata="$3" td="${4:-0}" seed_off="${5:-0}" CUR="${INIT_ADAPTER:-}"
+  echo "############### METHOD $name (reward=$rm lata=$lata td=$td seed_off=$seed_off) $(date +%H:%M:%S) ###############"
   for ((it=1; it<=ITERS; it++)); do
     echo "----- $name ITER $it/$ITERS $(date +%H:%M:%S) -----"
     local ROLL="$OUT/${name}_rollouts_it${it}.jsonl" ADP="$OUT/${name}_adapter_it${it}"
     serve_policy "$CUR"
-    collect "$TRAIN_TASK_IDS" "$N" "$TRAIN_TEMP" "abl_${name}_tr${it}" "$ROLL" "$it"
+    collect "$TRAIN_TASK_IDS" "$N" "$TRAIN_TEMP" "abl_${name}_tr${it}" "$ROLL" "$((seed_off + it))"
     stop_policy
     local lf=(); [ "$lata" = "1" ] && lf=(--lata)
+    local tf=(); [ "$td" != "0" ] && tf=(--td-alpha "$td")
+    local sf=(); [ "$seed_off" != "0" ] && sf=(--seed "$((seed_off + it))")
     local inf=(); [ -n "$CUR" ] && inf=(--adapter-in "$CUR")
     CUDA_VISIBLE_DEVICES=$POLICY_GPU $PYBIN scripts/grpo/grpo_update.py --rollouts "$ROLL" --base-model "$POLICY_MODEL" \
-      --out-adapter "$ADP" --domain $DOMAIN --reward-mode "$rm" --lr "$LR" "${lf[@]}" "${inf[@]}" || { echo "$name iter $it update FAILED"; break; }
+      --out-adapter "$ADP" --domain $DOMAIN --reward-mode "$rm" --lr "$LR" "${lf[@]}" "${tf[@]}" "${sf[@]}" "${inf[@]}" || { echo "$name iter $it update FAILED"; break; }
     CUR="$ADP"
     serve_policy "$CUR"
     collect "$EVAL_TASK_IDS" "$EVAL_TRIALS" "$EVAL_TEMP" "abl_${name}_ev${it}" "$OUT/${name}_eval_it${it}.jsonl" "$EVAL_SEED"
@@ -123,17 +130,34 @@ serve_policy ""
 collect "$EVAL_TASK_IDS" "$EVAL_TRIALS" "$EVAL_TEMP" "abl_base_ev" "$OUT/base_eval.jsonl" "$EVAL_SEED"
 stop_policy
 echo "[abl] BASE eval: $(passrate "$OUT/base_eval.jsonl")"
+# GRPO-from-SFT: measure the warm-start checkpoint itself (same night, same protocol) so the
+# per-iter curve has its true starting anchor — "did RL beat its own SFT start?"
+if [ -n "${INIT_ADAPTER:-}" ]; then
+  serve_policy "$INIT_ADAPTER"
+  collect "$EVAL_TASK_IDS" "$EVAL_TRIALS" "$EVAL_TEMP" "abl_init_ev" "$OUT/init_eval.jsonl" "$EVAL_SEED"
+  stop_policy
+  echo "[abl] INIT (warm-start) eval: $(passrate "$OUT/init_eval.jsonl")"
+fi
 # SAME-DAY 2x2 ablation, dual-GPU, DETERMINISTIC self-hosted usersim (base 7B, USER_TEMP=0):
 #   vanilla=binary/noLATA  prmlata=prm_lite/+LATA  prmonly=prm_lite/noLATA  lataonly=binary/+LATA
-run_method vanilla  binary   0
-run_method prmlata  prm_lite 1
-run_method prmonly  prm_lite 0
-run_method lataonly binary   1
+# METHODS (env): run a subset, e.g. METHODS=vanilla for a single-arm GRPO-from-SFT (+INIT_ADAPTER).
+METHODS="${METHODS:-vanilla prmlata prmonly lataonly}"
+TD_ALPHA="${TD_ALPHA:-1.05}"   # turn-discount factor for the turndiscount arm
+for m in $METHODS; do case "$m" in
+  vanilla)      run_method vanilla      binary   0;;
+  prmlata)      run_method prmlata      prm_lite 1;;
+  prmonly)      run_method prmonly      prm_lite 0;;
+  lataonly)     run_method lataonly     binary   1;;
+  turndiscount) run_method turndiscount binary   0 "$TD_ALPHA";;   # binary + early-token weighting, no LATA
+  lataonly_s*)  run_method "$m"          binary   1 0 "${m##*_s}";; # seed replicate: lataonly_s<seed> (rollout+update RNG offset; eval seed unchanged)
+  *) echo "[abl] unknown method: $m (skipped)";;
+esac; done
 echo "######## GRPO_ABLATION ALLDONE $(date) ########"
 echo "====== PAIRED ANALYSIS (multi-trial, bootstrap CI over tasks) ======"
-$PYBIN scripts/grpo/tau2_eval_analyze.py "$OUT/base_eval.jsonl" \
-  vanilla="$OUT/vanilla_eval_final.jsonl" prmlata="$OUT/prmlata_eval_final.jsonl" \
-  prmonly="$OUT/prmonly_eval_final.jsonl" lataonly="$OUT/lataonly_eval_final.jsonl" 2>&1 || echo "analyze failed"
+ANALYZE_ARGS=()
+[ -s "$OUT/init_eval.jsonl" ] && ANALYZE_ARGS+=("init=$OUT/init_eval.jsonl")
+for nm in $METHODS; do f="$OUT/${nm}_eval_final.jsonl"; [ -f "$f" ] && ANALYZE_ARGS+=("$nm=$f"); done
+$PYBIN scripts/grpo/tau2_eval_analyze.py "$OUT/base_eval.jsonl" "${ANALYZE_ARGS[@]}" 2>&1 || echo "analyze failed"
 echo "====== per-iter curves ======"
-for nm in vanilla prmlata prmonly lataonly; do for ((i=1;i<=ITERS;i++)); do f="$OUT/${nm}_eval_it${i}.jsonl"; [ -f "$f" ] && echo "$nm it$i: $(passrate "$f")"; done; done
+for nm in $METHODS; do for ((i=1;i<=ITERS;i++)); do f="$OUT/${nm}_eval_it${i}.jsonl"; [ -f "$f" ] && echo "$nm it$i: $(passrate "$f")"; done; done
 echo "ABLATION_ANALYSIS_DONE $(date)"

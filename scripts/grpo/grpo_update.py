@@ -201,6 +201,9 @@ def load_policy(base_model: str, adapter_in: str | None, targets: list[str],
     model = AutoModelForCausalLM.from_pretrained(
         source, trust_remote_code=True, low_cpu_mem_usage=True,
         torch_dtype=torch.bfloat16, quantization_config=bnb, device_map={"": 0},
+        # sdpa avoids materializing the full LxL attention matrix — eager OOM'd at 20K-token
+        # teacher trajectories (28 heads x 19218^2 fp32 = one 38.5GB alloc; fine <=4K, fatal >=16K)
+        attn_implementation="sdpa",
     )
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
@@ -217,17 +220,47 @@ def load_policy(base_model: str, adapter_in: str | None, targets: list[str],
     return model
 
 
-def rollout_loss(model, device, ids: list[int], mask: list[int], advantage: float, lata: bool) -> torch.Tensor | None:
+def rollout_loss(model, device, ids: list[int], mask: list[int], advantage: float, lata: bool,
+                 td_alpha: float = 0.0) -> torch.Tensor | None:
+    # td_alpha > 1 enables Turn-Discounted advantage: weight each assistant token by
+    # alpha^((N-1)-rank) (rank = its 0-indexed position among the N assistant tokens, in order),
+    # mean-normalized to 1 -> EARLY tokens get more advantage, protecting early-turn reasoning
+    # from the "quantity over quality" degeneration. A per-token REWEIGHT (orthogonal to LATA's
+    # 1/sqrt(L) NORM), applied on the masked positions only.
     n_asst = sum(mask)
     if n_asst == 0:
         return None
     input_ids = torch.tensor([ids], dtype=torch.long, device=device)
-    attn = torch.ones_like(input_ids)
-    out = model(input_ids=input_ids, attention_mask=attn)
-    logits = out.logits[:, :-1, :].float()
-    targets = input_ids[:, 1:]
-    logp = F.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)[0]  # [T-1]
+    # LONG-SEQUENCE MEMORY DISCIPLINE (20K-token teacher trajectories OOM'd three ways at 32GB):
+    # (1) NO attention_mask: batch=1 has no padding, and an explicit all-ones mask pushes SDPA
+    #     off the flash/is_causal path onto the math backend -> full LxL fp32 attention matrix
+    #     (28 heads x 19218^2 = 38.5GB).
+    # (2) NEVER materialize full-sequence logits: [19K, 152K vocab] is 5.9GB bf16 + 11GB fp32
+    #     inside cross_entropy + 11GB saved by its autograd. Instead run the BACKBONE (hidden
+    #     states are only [T, 3584] = 0.14GB), then lm_head+CE per 4096-token CHUNK under
+    #     torch.utils.checkpoint -> transients are chunk-sized and recomputed in backward.
+    # LoRA layers live inside the backbone modules, so calling it directly keeps them active.
+    core = model.get_base_model() if hasattr(model, "get_base_model") else model
+    hidden = core.model(input_ids=input_ids).last_hidden_state[:, :-1, :]  # [1, T-1, H]
+    flat_h = hidden.reshape(-1, hidden.size(-1))
+    tgt = input_ids[:, 1:].reshape(-1)
+    def _chunk_ce(h, t):
+        return F.cross_entropy(core.lm_head(h), t, reduction="none")
+    parts = []
+    for s in range(0, flat_h.size(0), 4096):
+        parts.append(-torch.utils.checkpoint.checkpoint(
+            _chunk_ce, flat_h[s:s + 4096], tgt[s:s + 4096], use_reentrant=False))
+    logp = torch.cat(parts)  # [T-1]
     mshift = torch.tensor(mask[1:], dtype=torch.float32, device=device)
+    if td_alpha and td_alpha > 1.0:
+        pos = torch.nonzero(mshift > 0, as_tuple=False).flatten()  # assistant-token positions, in order
+        n = pos.numel()
+        if n > 0:
+            ranks = torch.arange(n, dtype=torch.float32, device=device)
+            wv = td_alpha ** ((n - 1) - ranks)   # early tokens (small rank) -> high weight
+            wv = wv / wv.mean()                  # mean-normalize -> overall scale unchanged
+            mshift = mshift.clone()
+            mshift[pos] = wv
     sum_logp = (logp * mshift).sum()
     norm = math.sqrt(n_asst) if lata else float(n_asst)
     # minimize adv * NLL == minimize -adv * logp
@@ -286,6 +319,8 @@ def batched_loss(model, device, batch, pad_id, lata, kl_coef=0.0):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="One GRPO update pass over collected rollouts (QLoRA).")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="torch/python RNG seed for the UPDATE (multi-seed robustness replicates).")
     ap.add_argument("--rollouts", required=True)
     ap.add_argument("--base-model", default="/root/autodl-tmp/models/qwen25-7b-instruct")
     ap.add_argument("--adapter-in", default=None, help="existing LoRA to continue (else fresh)")
@@ -297,6 +332,9 @@ def main() -> int:
                          "continuous=use the raw reward (e.g. token-F1) and gate on its variance.")
     ap.add_argument("--beta", type=float, default=0.3)
     ap.add_argument("--lata", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--td-alpha", type=float, default=0.0,
+                    help="Turn-Discounted advantage: >1 (e.g. 1.05) weights early assistant tokens "
+                         "alpha^((N-1)-rank), mean-normalized. 0=off. Only the batch-size=1 path.")
     ap.add_argument("--rft", action="store_true",
                     help="Rejection-sampling fine-tune: treat EVERY rollout as a positive target (advantage=+1, plain mean-NLL, no group baseline, no LATA). Feed a success-only dataset.")
     ap.add_argument("--gate", action=argparse.BooleanOptionalAction, default=True,
@@ -321,6 +359,11 @@ def main() -> int:
     ap.add_argument("--progress-every", type=int, default=20,
                     help="print a progress line every N optimizer steps so the run isn't a black box.")
     args = ap.parse_args()
+    if args.seed is not None:
+        import random as _random
+        _random.seed(args.seed); torch.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
+        print(f"[grpo] RNG seeded: {args.seed}")
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA required.")
@@ -366,6 +409,8 @@ def main() -> int:
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
 
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    if args.td_alpha and args.td_alpha > 1.0 and args.batch_size > 1:
+        raise SystemExit("[grpo] --td-alpha is only wired for the batch-size=1 path; use --batch-size 1.")
     if args.batch_size > 1:
         prepared.sort(key=lambda x: len(x[0]))  # length-bucket -> minimal padding waste
     n_units = (len(prepared) + args.batch_size - 1) // args.batch_size if args.batch_size > 1 else len(prepared)
@@ -387,7 +432,7 @@ def main() -> int:
                     print(f"[grpo] ep{ep+1} step {step} batch {bi+1}/{n_units} loss={mean(losses[-args.progress_every:]):.4f}", flush=True)
         else:
             for k, (ids, mask, adv) in enumerate(prepared):
-                loss = rollout_loss(model, device, ids, mask, adv, args.lata)
+                loss = rollout_loss(model, device, ids, mask, adv, args.lata, args.td_alpha)
                 if loss is None or not torch.isfinite(loss):
                     continue
                 (loss / args.grad_accum).backward()
@@ -409,7 +454,7 @@ def main() -> int:
     metrics = {
         "rollouts": len(rollouts), "usable": len(prepared), "opt_steps": step,
         "mean_loss": mean(losses) if losses else None,
-        "reward_mode": args.reward_mode, "lata": args.lata, "lr": args.lr,
+        "reward_mode": args.reward_mode, "lata": args.lata, "td_alpha": args.td_alpha, "lr": args.lr,
         "rft": args.rft, "gate": args.gate,
         "advantages": {
             "mean_abs": mean([abs(a) for *_, a in prepared]),
