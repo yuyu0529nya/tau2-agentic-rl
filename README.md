@@ -5,6 +5,13 @@ on **tau2-bench airline**. The project covers the full path from baseline evalua
 teacher-trajectory distillation, on-policy rollout collection, QLoRA updates, paired evaluation,
 mechanism diagnosis, and multi-seed confirmation.
 
+> **Part of [Yu-Agentic-RL](https://github.com/yuyu0529nya/Yu-Agentic-RL)** (the flagship overview
+> + shared from-scratch GRPO trainer). This is its **hard-environment leg**; the
+> *controlled-environment RL-science leg* is
+> [**search-agent-rlvr**](https://github.com/yuyu0529nya/search-agent-rlvr). Runs single-node,
+> **dual-GPU**: one card hosts the self-hosted user-simulator + policy rollout servers, the other
+> runs the QLoRA update.
+
 ## Headline result
 **Held-out pass^1: base 0.20 → teacher-distilled SFT 0.41 → GRPO 0.55**.
 
